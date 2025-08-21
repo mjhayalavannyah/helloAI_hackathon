@@ -225,6 +225,11 @@
         
         const MODEL_URL = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@0.22.2/weights';
         const FACE_SIMILARITY_THRESHOLD = 0.5;
+        const FACE_MATCH_THRESHOLD = 0.5; // for FaceMatcher matches
+        const PROCESSING_INPUT_SIZE = 224; // TinyFaceDetector input size
+        const PROCESS_EVERY_N_SECONDS = 0.5; // frame step seconds
+        const DOWNSCALE_MAX_WIDTH = 640; // processing canvas width cap
+        const MAX_THUMBS_PER_PERSON = 8; // limit thumbnails for memory
 
         // --- AUTH LOGIC ---
         function getUsers() { return JSON.parse(localStorage.getItem('users_db')) || []; }
@@ -389,7 +394,8 @@
                 drawFaceOutline(detection);
                 
                 if (detection) {
-                    collectedDescriptors.push(detection.descriptor);
+                    // Store raw arrays (JSON-friendly). We'll recreate Float32Array later.
+                    collectedDescriptors.push(Array.from(detection.descriptor));
                 }
             }, 1000);
         }
@@ -422,6 +428,26 @@
         }
 
         // --- VIDEO SCANNING LOGIC ---
+        function buildLabeledFaceDescriptorsFromUsers() {
+            const users = getUsers();
+            const labeled = [];
+            for (const user of users) {
+                if (!user.faceDescriptors || user.faceDescriptors.length === 0) continue;
+                try {
+                    const descriptors = user.faceDescriptors.map(arr => new Float32Array(arr));
+                    labeled.push(new faceapi.LabeledFaceDescriptors(user.email, descriptors));
+                } catch (e) {
+                    // ignore malformed entries
+                }
+            }
+            return labeled;
+        }
+
+        function buildFaceMatcher() {
+            const labeled = buildLabeledFaceDescriptorsFromUsers();
+            if (!labeled || labeled.length === 0) return null;
+            return new faceapi.FaceMatcher(labeled, FACE_MATCH_THRESHOLD);
+        }
         async function loadVideoModels() {
             statusMessage.textContent = 'Loading AI Models...';
             statusContainer.classList.remove('hidden');
@@ -439,72 +465,148 @@
             mainContent.classList.add('hidden');
             videoPlayer.src = URL.createObjectURL(file);
             await loadVideoModels();
-            processVideo();
+            const matcher = buildFaceMatcher();
+            processVideo(matcher);
         });
 
-        async function processVideo() {
-            videoPlayer.play();
+        async function processVideo(matcher) {
             statusContainer.classList.remove('hidden');
             loader.classList.remove('hidden');
-            const detectedPeople = [];
             const canvasCtx = frameCanvas.getContext('2d');
-            
-            videoPlayer.onseeked = async () => {
-                if (videoPlayer.paused) return;
-                const progress = (videoPlayer.currentTime / videoPlayer.duration) * 100;
+
+            // Prepare processing canvas (downscaled) to speed up detection
+            const processingCanvas = document.createElement('canvas');
+            const processingCtx = processingCanvas.getContext('2d');
+
+            const tfdOptions = new faceapi.TinyFaceDetectorOptions({ inputSize: PROCESSING_INPUT_SIZE, scoreThreshold: 0.5 });
+
+            // Data structures for matches
+            const matchesByLabel = new Map(); // label(email) -> { label, faces: [], count, boxes: [] }
+
+            const duration = videoPlayer.duration || 0;
+            const step = Math.max(PROCESS_EVERY_N_SECONDS, 0.1);
+
+            // Ensure metadata loaded
+            if (isNaN(duration) || duration === 0) {
+                await new Promise(resolve => {
+                    videoPlayer.onloadedmetadata = resolve;
+                });
+            }
+
+            // Initialize canvases to video size
+            frameCanvas.width = videoPlayer.videoWidth;
+            frameCanvas.height = videoPlayer.videoHeight;
+
+            // Determine processing downscale size
+            const scale = Math.min(1, DOWNSCALE_MAX_WIDTH / frameCanvas.width || 1);
+            processingCanvas.width = Math.max(1, Math.round(frameCanvas.width * scale));
+            processingCanvas.height = Math.max(1, Math.round(frameCanvas.height * scale));
+
+            let currentTime = 0;
+
+            const processCurrentFrame = async () => {
+                const progress = (currentTime / duration) * 100;
                 progressBar.style.width = `${progress}%`;
                 statusMessage.textContent = `Processing Video... ${Math.round(progress)}%`;
-                
-                frameCanvas.width = videoPlayer.videoWidth;
-                frameCanvas.height = videoPlayer.videoHeight;
-                canvasCtx.drawImage(videoPlayer, 0, 0, frameCanvas.width, frameCanvas.height);
-                
-                const detections = await faceapi.detectAllFaces(frameCanvas, new faceapi.TinyFaceDetectorOptions()).withFaceLandmarks().withFaceDescriptors();
 
-                for (const detection of detections) {
-                    const { descriptor, detection: { box } } = detection;
-                    const faceCanvas = document.createElement('canvas');
-                    const faceCtx = faceCanvas.getContext('2d');
-                    const margin = box.width * 0.15;
-                    faceCanvas.width = box.width + margin * 2;
-                    faceCanvas.height = box.height + margin * 2;
-                    faceCtx.drawImage(frameCanvas, box.x - margin, box.y - margin, box.width + margin * 2, box.height + margin * 2, 0, 0, faceCanvas.width, faceCanvas.height);
-                    const faceImage = faceCanvas.toDataURL('image/jpeg');
-                    let bestMatch = { distance: Infinity, person: null };
-                    for (const person of detectedPeople) {
-                        const distance = faceapi.euclideanDistance(descriptor, person.descriptor);
-                        if (distance < bestMatch.distance) bestMatch = { distance, person };
-                    }
-                    if (bestMatch.person && bestMatch.distance < FACE_SIMILARITY_THRESHOLD) {
-                        bestMatch.person.faces.push({ image: faceImage, box });
-                    } else {
-                        detectedPeople.push({ id: detectedPeople.length + 1, descriptor: descriptor, faces: [{ image: faceImage, box }] });
+                // Seek and wait
+                await new Promise(resolve => {
+                    videoPlayer.onseeked = resolve;
+                    videoPlayer.currentTime = Math.min(currentTime, duration);
+                });
+
+                // Draw full-size frame for thumbnail crops
+                canvasCtx.drawImage(videoPlayer, 0, 0, frameCanvas.width, frameCanvas.height);
+
+                // Draw downscaled frame for detection
+                processingCtx.drawImage(videoPlayer, 0, 0, processingCanvas.width, processingCanvas.height);
+
+                const detections = await faceapi
+                    .detectAllFaces(processingCanvas, tfdOptions)
+                    .withFaceLandmarks()
+                    .withFaceDescriptors();
+
+                // Map boxes back to full-res coordinates
+                const xFactor = frameCanvas.width / processingCanvas.width;
+                const yFactor = frameCanvas.height / processingCanvas.height;
+
+                for (const d of detections) {
+                    const descriptor = d.descriptor;
+                    const box = d.detection.box;
+                    const fullBox = {
+                        x: box.x * xFactor,
+                        y: box.y * yFactor,
+                        width: box.width * xFactor,
+                        height: box.height * yFactor
+                    };
+
+                    // If we have a matcher, match to registered users
+                    if (matcher) {
+                        const best = matcher.findBestMatch(descriptor);
+                        if (best && best.label !== 'unknown' && best.distance <= FACE_MATCH_THRESHOLD) {
+                            if (!matchesByLabel.has(best.label)) {
+                                matchesByLabel.set(best.label, { label: best.label, faces: [], count: 0, boxes: [] });
+                            }
+                            const rec = matchesByLabel.get(best.label);
+                            rec.count += 1;
+                            rec.boxes.push({ time: currentTime, box: fullBox });
+                            if (rec.faces.length < MAX_THUMBS_PER_PERSON) {
+                                const faceCanvas = document.createElement('canvas');
+                                const faceCtx = faceCanvas.getContext('2d');
+                                const margin = fullBox.width * 0.15;
+                                faceCanvas.width = Math.max(1, Math.round(fullBox.width + margin * 2));
+                                faceCanvas.height = Math.max(1, Math.round(fullBox.height + margin * 2));
+                                faceCtx.drawImage(
+                                    frameCanvas,
+                                    fullBox.x - margin,
+                                    fullBox.y - margin,
+                                    fullBox.width + margin * 2,
+                                    fullBox.height + margin * 2,
+                                    0,
+                                    0,
+                                    faceCanvas.width,
+                                    faceCanvas.height
+                                );
+                                rec.faces.push({ image: faceCanvas.toDataURL('image/jpeg'), box: fullBox });
+                            }
+                        }
                     }
                 }
 
-                if (videoPlayer.currentTime < videoPlayer.duration) {
-                    videoPlayer.currentTime = Math.min(videoPlayer.currentTime + 1, videoPlayer.duration);
+                currentTime += step;
+                if (currentTime <= duration) {
+                    await processCurrentFrame();
                 } else {
-                    videoPlayer.pause();
-                    finalizeProcessing(detectedPeople);
+                    finalizeProcessingMatches(matchesByLabel);
                 }
             };
-            videoPlayer.currentTime = 0;
+
+            await processCurrentFrame();
         }
 
-        function finalizeProcessing(people) {
+        function finalizeProcessingMatches(matchesByLabel) {
             statusContainer.classList.add('hidden');
             resultsContainer.classList.remove('hidden');
-            if (people.length === 0) {
-                 resultsGrid.innerHTML = `<p class="text-center text-gray-400 col-span-full">No faces were detected in this video.</p>`;
-                 return;
+
+            const entries = Array.from(matchesByLabel.values());
+            if (entries.length === 0) {
+                resultsGrid.innerHTML = `<p class="text-center text-gray-400 col-span-full">No registered users were matched in this video.</p>`;
+                return;
             }
+
             resultsGrid.innerHTML = '';
-            people.forEach(person => {
-                const mainFace = person.faces.reduce((a, b) => (a.box.width > b.box.width ? a : b));
+            entries.forEach(entry => {
+                const mainFace = entry.faces.length > 0 ? entry.faces.reduce((a, b) => (a.box.width > b.box.width ? a : b)) : null;
                 const personCard = document.createElement('div');
                 personCard.className = 'bg-gray-700/50 rounded-lg p-4 flex flex-col items-center';
-                personCard.innerHTML = `<h3 class="text-xl font-bold mb-3 text-white">Person #${person.id}</h3><img src="${mainFace.image}" alt="Person ${person.id}" class="w-32 h-32 rounded-full object-cover border-4 border-blue-500 mb-4"><p class="text-sm text-gray-400 mb-3">${person.faces.length} appearances found</p><div class="grid grid-cols-4 sm:grid-cols-5 gap-2 w-full">${person.faces.map(face => `<img src="${face.image}" class="w-full h-auto rounded-md object-cover aspect-square">`).join('')}</div>`;
+                personCard.innerHTML = `
+                    <h3 class="text-xl font-bold mb-3 text-white">${entry.label}</h3>
+                    ${mainFace ? `<img src="${mainFace.image}" alt="${entry.label}" class="w-32 h-32 rounded-full object-cover border-4 border-blue-500 mb-4">` : ''}
+                    <p class="text-sm text-gray-400 mb-3">${entry.count} appearances found</p>
+                    <div class="grid grid-cols-4 sm:grid-cols-5 gap-2 w-full">
+                        ${entry.faces.map(face => `<img src="${face.image}" class="w-full h-auto rounded-md object-cover aspect-square">`).join('')}
+                    </div>
+                `;
                 resultsGrid.appendChild(personCard);
             });
         }
